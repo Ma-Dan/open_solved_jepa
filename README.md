@@ -127,6 +127,21 @@ Instead, `platonic_intact` keeps the visual-motor latent manifold $`\mathcal{M}_
   <img src="assets/06_demo4_bimanual_handoff_and_limit.gif" width="96%" alt="Bimanual Handoff and Clutter Limit">
 </p>
 
+### 5. Real-Time Interactive Viewer on macOS / Linux (`live_jepa.py`)
+`live_jepa.py` loads a trained checkpoint from `runs/` and the local frozen SigLIP encoder from `models/siglip-base-patch16-224/`, runs the policy in closed loop inside LIBERO/MuJoCo, and renders both `agentview` and wrist cameras in an OpenCV window with real-time pacing. On macOS it automatically selects `MUJOCO_GL=glfw` and uses Apple `MPS` when available (CPU fallback); it also works with minimal envs that lack `timm` or `transformers` (automatic torchvision/tokenizer fallback).
+
+```bash
+# Real-time interactive rollout (default: runs/platonic_intact.pt)
+python live_jepa.py --suite libero_goal --task 0 --mode platonic_intact
+
+# Counterfactual prompt switching with T (push -> pull)
+python live_jepa.py --suite libero_goal --task 5 \
+  --prompt "push the plate to the front of the stove" \
+  --alt-prompt "pull the plate back from the stove"
+```
+
+Window keys: `Q/ESC` quit · `R` reset episode · `N` next task · `SPACE/P` pause · `T` toggle `--alt-prompt` · `-` / `=` adjust target sim FPS. Use `--list-tasks --suite <suite>` to list task indices and `--headless` for automated smoke tests.
+
 ---
 
 ## 5. Internal Ablations & Three Hard Structural Limitations
@@ -176,11 +191,12 @@ open_solved_jepa/
 │   ├── plot_results.py             # 3-panel benchmark plotter
 │   ├── render_architecture_diagram.py
 │   └── render_same_style_card.py
+├── live_jepa.py                    # Real-time interactive macOS/Linux viewer (OpenCV + MPS/CPU)
 ├── index.html                      # Bilingual GitHub Pages project blog
 └── requirements.txt
 ```
 
-*Note: This repository ships source code and archived JSON results; LIBERO HDF5 demos (`./data`), `zju3dv/SADL`, and `.pt` checkpoints are external setup steps.*
+*Note: This repository ships source code and archived JSON results; LIBERO HDF5 demos (`./data`) and `zju3dv/SADL` are external setup steps. Trained checkpoints (`runs/*.pt`), training/eval JSON logs, demo GIFs, and the frozen SigLIP text encoder (`models/siglip-base-patch16-224/`) are published on ModelScope: [`CandyMa/open_solved_jepa`](https://modelscope.cn/models/CandyMa/open_solved_jepa). Place `runs/` and `models/` at the repository root for `live_jepa.py`.*
 
 ```bash
 # 0. Verify all archived benchmark totals, mirrors, and local links (zero GPU, stdlib only)
@@ -206,7 +222,12 @@ python src/bench_v0_latency.py --ckpt ./runs/platonic_intact.pt
 
 # 6. Run 3-camera bimanual red-block handoff + mid-air yank + duplicate-block clutter stress test
 MUJOCO_GL=egl python src/bimanual_handoff.py
+
+# 7. Launch the real-time interactive viewer on macOS/Linux (after fetching runs/ and models/)
+python live_jepa.py --suite libero_goal --task 0 --mode platonic_intact
 ```
+
+Trained artifacts: https://modelscope.cn/models/CandyMa/open_solved_jepa (`runs/` checkpoints + logs/GIFs and `models/siglip-base-patch16-224/`, excluding `.cache`).
 
 ---
 

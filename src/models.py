@@ -7,13 +7,54 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import timm
+
+try:
+    import timm
+except ImportError:  # pragma: no cover - fallback for minimal envs without timm
+    timm = None
 
 SADL_MODEL_DIR = Path(__file__).resolve().parent.parent / "third_party" / "SADL" / "src" / "model"
 if str(SADL_MODEL_DIR) not in sys.path:
     sys.path.insert(0, str(SADL_MODEL_DIR))
 
 from module import ARPredictor, Embedder, IntentActionActor, MLP  # type: ignore
+
+
+class _TorchvisionResNet18Stages(nn.Module):
+    """Minimal torchvision ResNet18 backbone matching timm features_only (stride-8/16)."""
+
+    def __init__(self, pretrained: bool = False) -> None:
+        super().__init__()
+        from torchvision.models import ResNet18_Weights, resnet18
+
+        base = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
+        # Register only the modules used by out_indices=(2, 3) so state_dict keys
+        # match timm's features_only ResNet18 exactly (no layer4/fc parameters).
+        self.conv1 = base.conv1
+        self.bn1 = base.bn1
+        self.layer1 = base.layer1
+        self.layer2 = base.layer2
+        self.layer3 = base.layer3
+        self.relu = base.relu
+        self.maxpool = base.maxpool
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        x = self.maxpool(self.relu(self.bn1(self.conv1(x))))
+        x = self.layer1(x)
+        f2 = self.layer2(x)
+        f3 = self.layer3(f2)
+        return [f2, f3]
+
+
+def _create_resnet18_features(pretrained: bool) -> nn.Module:
+    if timm is not None:
+        return timm.create_model(
+            "resnet18",
+            pretrained=pretrained,
+            features_only=True,
+            out_indices=(2, 3),  # stride 8 (128ch, 16x16) and stride 16 (256ch, 8x8)
+        )
+    return _TorchvisionResNet18Stages(pretrained=pretrained)
 
 
 class SpatialSoftmax(nn.Module):
@@ -44,12 +85,7 @@ class DualViewSpatialEncoder(nn.Module):
 
     def __init__(self, proprio_dim: int = 12, embed_dim: int = 256, pretrained: bool = True) -> None:
         super().__init__()
-        self.trunk = timm.create_model(
-            "resnet18",
-            pretrained=pretrained,
-            features_only=True,
-            out_indices=(2, 3),  # stride 8 (128ch, 16x16) and stride 16 (256ch, 8x8)
-        )
+        self.trunk = _create_resnet18_features(pretrained)
         self.kp_reduce = nn.Conv2d(128, 64, kernel_size=1)
         self.spatial_softmax = SpatialSoftmax(16, 16)
         self.register_buffer("img_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))

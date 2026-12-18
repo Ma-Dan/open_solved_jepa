@@ -71,9 +71,33 @@ class SigLIPEmbedder:
         local_cache = "./models/siglip-base-patch16-224"
         if model_dir == "google/siglip-base-patch16-224" and os.path.isdir(local_cache):
             model_dir = local_cache
-        self.processor = AutoProcessor.from_pretrained(model_dir)
+        self._fallback_tok = None
+        try:
+            self.processor = AutoProcessor.from_pretrained(model_dir)
+        except Exception:
+            # Lighter fallback when sentencepiece is unavailable: use tokenizer.json directly.
+            from tokenizers import Tokenizer
+
+            self.processor = None
+            self._fallback_tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
+            self._fallback_pad_id = 1  # "</s>" padding token in SigLIP
+            self._fallback_max_len = 64
         self.model = AutoModel.from_pretrained(model_dir).to(device).eval()
         self._cache: dict[str, torch.Tensor] = {}
+
+    def _tokenize_fallback(self, texts: list[str]) -> dict[str, torch.Tensor]:
+        # Match SiglipProcessor(text=..., padding="max_length", truncation=True):
+        # it returns only `input_ids` (no attention_mask) padded with "</s>" to 64.
+        ids_list = []
+        for text in texts:
+            ids = self._fallback_tok.encode(text).ids
+            if len(ids) > self._fallback_max_len:
+                ids = ids[: self._fallback_max_len - 1] + ids[-1:]
+            pad_len = self._fallback_max_len - len(ids)
+            ids_list.append(ids + [self._fallback_pad_id] * pad_len)
+        return {
+            "input_ids": torch.tensor(ids_list, dtype=torch.long, device=self.device),
+        }
 
     @torch.no_grad()
     def encode_texts(self, texts: list[str], batch_size: int = 64) -> torch.Tensor:
@@ -82,10 +106,16 @@ class SigLIPEmbedder:
             unique_missing = sorted(set(missing))
             for i in range(0, len(unique_missing), batch_size):
                 chunk = unique_missing[i : i + batch_size]
-                inp = self.processor(
-                    text=chunk, padding="max_length", truncation=True, return_tensors="pt"
-                ).to(self.device)
-                feats = F.normalize(self.model.get_text_features(**inp).float(), dim=-1).cpu()
+                if self.processor is not None:
+                    inp = self.processor(
+                        text=chunk, padding="max_length", truncation=True, return_tensors="pt"
+                    ).to(self.device)
+                else:
+                    inp = self._tokenize_fallback(chunk)
+                out = self.model.get_text_features(**inp)
+                if not torch.is_tensor(out):
+                    out = out.pooler_output if getattr(out, "pooler_output", None) is not None else out.last_hidden_state[..., -1, :]
+                feats = F.normalize(out.float(), dim=-1).cpu()
                 for t, f in zip(chunk, feats):
                     self._cache[t] = f
         return torch.stack([self._cache[t] for t in texts], dim=0)
