@@ -32,8 +32,9 @@
 3. [Core Mechanism & Alignment Architecture (De-Hyped)](#3-core-mechanism--alignment-architecture-de-hyped)
 4. [Live 3D MuJoCo Demonstrations](#4-live-3d-mujoco-demonstrations)
 5. [Internal Ablations & Three Hard Structural Limitations](#5-internal-ablations--three-hard-structural-limitations)
-6. [Repository Structure & Quick Start](#6-repository-structure--quick-start)
-7. [Citation & License](#7-citation--license)
+6. [Frozen-Backbone Object Position & Motion Side-Head](#6-frozen-backbone-object-position--motion-side-head)
+7. [Repository Structure & Quick Start](#7-repository-structure--quick-start)
+8. [Citation & License](#8-citation--license)
 
 ---
 
@@ -140,7 +141,9 @@ python live_jepa.py --suite libero_goal --task 5 \
   --alt-prompt "pull the plate back from the stove"
 ```
 
-Window keys: `Q/ESC` quit · `R` reset episode · `N` next task · `SPACE/P` pause · `T` toggle `--alt-prompt` · `-` / `=` adjust target sim FPS. Use `--list-tasks --suite <suite>` to list task indices and `--headless` for automated smoke tests.
+Window keys: `Q/ESC` quit · `R` reset episode · `N` next task · `SPACE/P` pause · `T` toggle `--alt-prompt` · `O` toggle Object Position & Motion side-head overlay · `-` / `=` adjust target sim FPS. Use `--list-tasks --suite <suite>` to list task indices and `--headless` for automated smoke tests.
+
+If `runs/side_head.pt` exists (or is passed via `--side-head`), `live_jepa.py` also runs the frozen-backbone **Object Position & Motion side-head** every frame and overlays predicted object positions (colored dots + presence confidence) and velocity vectors (arrows scaled by `--side-head-arrow-seconds`, default 0.5s) on the upright `agentview` image. Relevant options: `--no-side-head`, `--side-head-every`, `--side-head-threshold`, `--side-head-max-slots`. Note: the current side-head is supervised only on rigid objects exposed in LIBERO `obs` as `*_pos` (bowls, plates, bottles, boxes, etc.); articulated drawer/cabinet bodies are not among its training labels, so task 0's drawer is not annotated.
 
 ---
 
@@ -161,7 +164,47 @@ Window keys: `Q/ESC` quit · `R` reset episode · `N` next task · `SPACE/P` pau
 
 ---
 
-## 6. Repository Structure & Quick Start
+## 6. Frozen-Backbone Object Position & Motion Side-Head
+
+To test whether the trained latent representation supports an auxiliary scene-state readout without changing the action policy, we added a **frozen-backbone object side-head** prototype. The base `platonic_intact` encoder and projector (`16.22M` parameters) are kept frozen in `eval()` mode; only a `3.55M`-parameter object-query decoder is trained.
+
+**Architecture**: multi-scale spatial tokens from the frozen ResNet18 `f2` (`16×16×128`) and `f3` (`8×8×256`) maps of both `agentview` and wrist cameras are projected and combined with positional/camera embeddings and the frozen global latent $`z_t`$. A 3-layer Transformer decoder with `12` learned object queries predicts per slot:
+- `pos_cm`: world-frame object position (`cm`)
+- `vel_cms`: 5-step object velocity (`cm/s`, `0.25s` horizon)
+- `presence_logit`: object-slot existence logit
+
+Orientation is intentionally omitted; predictions are matched to simulator ground-truth objects with Hungarian matching and trained with position/velocity Smooth-L1 + presence BCE losses (scripts: [`src/collect_side_head_data.py`](src/collect_side_head_data.py), [`src/object_side_head.py`](src/object_side_head.py), [`src/train_object_side_head.py`](src/train_object_side_head.py)).
+
+### Training Record (RTX 4090)
+
+- **Data collection**: all 40 LIBERO tasks × 8 init states × max 140 steps = **42,185 frames**, `74/320` successful episodes, **2.0 GB** of compressed shards (`runs/side_head_data/` on the GPU machine, not committed to git).
+- **Split**: 31,519 train frames / 10,666 validation frames (2 held-out init episodes per task).
+- **Optimization**: `40` epochs, batch size `64`, `lr=3e-4`, `12` slots, `val_loss` selection; best checkpoint at epoch **38**, ~13 min total.
+- **Checkpoint**: `runs/side_head.pt` (14 MB); logs: `runs/side_head_train.log`, `runs/side_head_collect.log`. All three are published on ModelScope at [`CandyMa/open_solved_jepa`](https://modelscope.cn/models/CandyMa/open_solved_jepa).
+
+| Validation metric | Result |
+|---|---:|
+| Position R² | **0.9986** |
+| Position MAE | **0.504 cm** |
+| Position constant-baseline MAE | 20.256 cm |
+| Velocity R² | **0.897** |
+| Velocity R² (zero baseline) | **0.898** |
+| Active-frame velocity cosine | **0.803** |
+| Active-frame velocity R² (zero baseline) | **0.904** |
+| Presence accuracy | **0.961** |
+| Mean presence probability (matched / unmatched slots) | **0.944 / 0.040** |
+
+Example training command (GPU):
+
+```bash
+python src/collect_side_head_data.py --tasks all --out-dir runs/side_head_data --n-init 8 --max-steps 140 --device cuda
+python src/train_object_side_head.py --data-dir runs/side_head_data --output runs/side_head.pt \
+    --device cuda --epochs 40 --batch-size 64 --lr 3e-4 --val-episodes 2 --num-slots 12
+```
+
+---
+
+## 7. Repository Structure & Quick Start
 
 ```text
 open_solved_jepa/
@@ -187,6 +230,9 @@ open_solved_jepa/
 │   ├── train.py                    # Unified trainer for visual_intact, frame_align, and platonic_intact
 │   ├── eval_offline.py             # Held-out alignment, retrieval R@1, and unseen adverb evaluation
 │   ├── eval_mujoco.py              # Live 40-task 3D MuJoCo closed-loop rollout & GIF recorder
+│   ├── collect_side_head_data.py   # Collect LIBERO rollouts + object position/velocity labels
+│   ├── object_side_head.py         # Frozen-backbone object-query side-head (pos_cm, vel_cms, presence)
+│   ├── train_object_side_head.py   # Train / eval frozen-backbone object side-head
 │   ├── bimanual_handoff.py         # 3-camera 14-DoF red-block handoff + mid-air yank + clutter test
 │   ├── plot_results.py             # 3-panel benchmark plotter
 │   ├── render_architecture_diagram.py
@@ -225,13 +271,18 @@ MUJOCO_GL=egl python src/bimanual_handoff.py
 
 # 7. Launch the real-time interactive viewer on macOS/Linux (after fetching runs/ and models/)
 python live_jepa.py --suite libero_goal --task 0 --mode platonic_intact
+
+# 8. Train the frozen-backbone object position & motion side-head (GPU recommended)
+python src/collect_side_head_data.py --tasks all --out-dir runs/side_head_data --n-init 8 --max-steps 140 --device cuda
+python src/train_object_side_head.py --data-dir runs/side_head_data --output runs/side_head.pt \
+    --device cuda --epochs 40 --batch-size 64 --lr 3e-4 --val-episodes 2 --num-slots 12
 ```
 
-Trained artifacts: https://modelscope.cn/models/CandyMa/open_solved_jepa (`runs/` checkpoints + logs/GIFs and `models/siglip-base-patch16-224/`, excluding `.cache`).
+Trained artifacts: https://modelscope.cn/models/CandyMa/open_solved_jepa (`runs/` checkpoints + logs/GIFs including `runs/side_head.pt`, `runs/side_head_train.log`, `runs/side_head_collect.log`, and `models/siglip-base-patch16-224/`, excluding `.cache`).
 
 ---
 
-## 7. Citation & License
+## 8. Citation & License
 
 If you find this open reproduction, benchmark suite, or empirical audit helpful, please cite this repository alongside the foundational open-source `INTACT` and `SADL` works that our implementation builds upon:
 

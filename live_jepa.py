@@ -5,12 +5,17 @@ Loads a checkpoint from ./runs (default: runs/platonic_intact.pt), runs the
 policy in closed loop inside LIBERO / MuJoCo, and renders the live scene
 (agentview + wrist camera) in an OpenCV window with wall-clock pacing.
 
+If runs/side_head.pt (or --side-head) exists, the frozen-backbone Object
+Position & Motion side-head is also run on every frame and its predicted
+object positions / velocity vectors (cm, cm/s) are overlaid on the agentview.
+
 Window keys:
     Q / ESC   quit
     R         restart current episode
     N         next task in the suite
     SPACE / P pause / resume
     T         toggle between --prompt and --alt-prompt (counterfactual demo)
+    O         toggle Object Position & Motion side-head overlay
     - / =     slower / faster (target simulator FPS)
 
 Example (macOS, jepa env):
@@ -133,6 +138,7 @@ from libero.libero.envs import OffScreenRenderEnv  # noqa: E402
 
 from dataset import SigLIPEmbedder, extract_proprio_from_env_obs  # noqa: E402
 from eval_offline import load_trained_model  # noqa: E402
+from object_side_head import load_side_head, predict_objects_from_obs  # noqa: E402
 
 SUITES = ("libero_goal", "libero_spatial", "libero_object", "libero_10")
 MAX_STEPS = {
@@ -247,6 +253,39 @@ class LiveJEPA:
         self.e_alt = None
         self.use_alt_prompt = False
         self.current_prompt = ""
+
+        # Optional frozen-backbone object position / motion side-head overlay.
+        self.side_head = None
+        self.side_head_enabled = False
+        self.last_side_head = None
+        self.agentview_cam_id = None
+        self.side_head_every = max(1, int(args.side_head_every))
+        self.side_head_threshold = float(args.side_head_threshold)
+        self.side_head_max_slots = int(args.side_head_max_slots)
+        self.side_head_arrow_seconds = float(args.side_head_arrow_seconds)
+        self.side_head_palette_bgr = [
+            (80, 255, 80),
+            (60, 200, 255),
+            (255, 180, 60),
+            (255, 80, 255),
+            (60, 255, 255),
+            (120, 120, 255),
+            (255, 220, 140),
+            (160, 255, 120),
+        ]
+        if not args.no_side_head and args.side_head:
+            side_head_path = Path(args.side_head).expanduser()
+            if side_head_path.is_file():
+                try:
+                    self.side_head, side_payload = load_side_head(str(side_head_path), self.device)
+                    self.side_head_enabled = True
+                    slots = side_payload.get("config", {}).get("num_slots", "?")
+                    print(f"side-head: loaded {side_head_path} (slots={slots}, threshold={self.side_head_threshold})")
+                except Exception as exc:
+                    print(f"[side-head] failed to load {side_head_path}: {exc}")
+            else:
+                print(f"[side-head] checkpoint not found: {side_head_path} (overlay disabled)")
+
         self.set_task(int(args.task))
 
     def set_task(self, index: int) -> None:
@@ -270,6 +309,11 @@ class LiveJEPA:
         self.env.seed(0)
         self.env.reset()
         reset_env_done(self.env)
+        try:
+            self.agentview_cam_id = self.env.sim.model.camera_name2id("agentview")
+        except Exception:
+            self.agentview_cam_id = None
+        self.last_side_head = None
 
         self.base_prompt = (self.args.prompt or task.language).strip()
         self.alt_prompt = self.args.alt_prompt.strip() if self.args.alt_prompt else None
@@ -308,6 +352,7 @@ class LiveJEPA:
             obs, _, _, _ = self.env.step(np.zeros(7, dtype=np.float64))
             reset_env_done(self.env)
         self.executed_buffer = []
+        self.last_side_head = None
         return obs
 
     def _current_text_emb(self):
@@ -322,6 +367,113 @@ class LiveJEPA:
         self.use_alt_prompt = not self.use_alt_prompt
         self.current_prompt = self.alt_prompt if self.use_alt_prompt else self.base_prompt
         print(f"[prompt] {self.current_prompt}")
+
+    def _update_side_head(self, obs) -> None:
+        if not self.side_head_enabled or self.side_head is None:
+            self.last_side_head = None
+            return
+        try:
+            self.last_side_head = predict_objects_from_obs(
+                self.model,
+                self.side_head,
+                self.p_mean,
+                self.p_std,
+                obs["agentview_image"],
+                obs["robot0_eye_in_hand_image"],
+                extract_proprio_from_env_obs(obs),
+                self.device,
+            )
+        except Exception as exc:
+            print(f"[side-head] inference failed: {exc}")
+            self.side_head_enabled = False
+            self.last_side_head = None
+
+    def _project_world_to_display(self, point_m):
+        """Project a world-frame point (meters) to upright agentview display pixels."""
+        if self.env is None or self.agentview_cam_id is None:
+            return None
+        try:
+            cam_pos = np.asarray(
+                self.env.sim.data.cam_xpos[self.agentview_cam_id], dtype=np.float64
+            )
+            cam_mat = np.asarray(
+                self.env.sim.data.cam_xmat[self.agentview_cam_id], dtype=np.float64
+            ).reshape(3, 3)
+            fovy = float(np.deg2rad(self.env.sim.model.cam_fovy[self.agentview_cam_id]))
+        except Exception:
+            return None
+        loc = cam_mat.T @ (np.asarray(point_m, dtype=np.float64) - cam_pos)
+        if loc[2] >= -1e-4:
+            return None
+        focal = 0.5 * 128.0 / np.tan(fovy * 0.5)
+        # MuJoCo's camera local +X maps to image-left for LIBERO's upright
+        # agentview convention (the raw obs is rotated 180 deg for display).
+        u = 64.0 - (loc[0] / -loc[2]) * focal
+        v = 64.0 - (loc[1] / -loc[2]) * focal
+        scale = float(self.display_size) / 128.0
+        x = int(round(u * scale))
+        y = int(round(v * scale))
+        if not (0 <= x < self.display_size and 0 <= y < self.display_size):
+            return None
+        return x, y
+
+    def _draw_side_head_overlay(self, image_bgr: np.ndarray) -> None:
+        if not self.side_head_enabled or self.last_side_head is None:
+            return
+        pred = self.last_side_head
+        order = pred.get("order")
+        if order is None or len(order) == 0:
+            return
+        pos_cm = pred["pos_cm"]
+        vel_cms = pred["vel_cms"]
+        presence = pred["presence_prob"]
+        drawn = 0
+        size = image_bgr.shape[1]
+        radius = max(4, int(round(5.0 * size / 384.0)))
+        for slot in order:
+            if drawn >= self.side_head_max_slots:
+                break
+            conf = float(presence[slot])
+            if conf < self.side_head_threshold:
+                continue
+            p_m = np.asarray(pos_cm[slot], dtype=np.float64) / 100.0
+            v_mps = np.asarray(vel_cms[slot], dtype=np.float64) / 100.0
+            xy0 = self._project_world_to_display(p_m)
+            if xy0 is None:
+                continue
+            color = self.side_head_palette_bgr[drawn % len(self.side_head_palette_bgr)]
+            cv2.circle(image_bgr, xy0, radius, color, 2, cv2.LINE_AA)
+            cv2.circle(image_bgr, xy0, max(1, radius // 2), color, -1, cv2.LINE_AA)
+            if float(np.linalg.norm(v_mps)) > 0.005:  # > 0.5 cm/s
+                p_next = p_m + v_mps * self.side_head_arrow_seconds
+                xy1 = self._project_world_to_display(p_next)
+                if xy1 is not None and xy1 != xy0:
+                    cv2.arrowedLine(
+                        image_bgr, xy0, xy1, color, 2, cv2.LINE_AA, tipLength=0.25
+                    )
+            label = f"#{drawn + 1}:{conf:.2f}"
+            tx = min(max(4, xy0[0] + radius + 3), max(4, size - 74))
+            ty = min(max(15, xy0[1] - radius - 4), max(15, image_bgr.shape[0] - 4))
+            put_text(image_bgr, label, (tx, ty), color, scale=0.45, thickness=1)
+            drawn += 1
+        if drawn > 0:
+            put_text(
+                image_bgr,
+                f"side-head pos(cm) / vel(cm/s), arrows={self.side_head_arrow_seconds:g}s",
+                (8, image_bgr.shape[0] - 7),
+                (235, 235, 235),
+                scale=0.42,
+                thickness=1,
+            )
+
+    def toggle_side_head(self) -> None:
+        if self.side_head is None:
+            print("[info] side-head not loaded")
+            return
+        self.side_head_enabled = not self.side_head_enabled
+        if not self.side_head_enabled:
+            self.last_side_head = None
+        print(f"side-head overlay: {'ON' if self.side_head_enabled else 'OFF'}")
 
     def _predict_chunk(self, obs) -> np.ndarray:
         av = np.transpose(obs["agentview_image"], (2, 0, 1))[None].astype(np.uint8, copy=False)
@@ -413,9 +565,36 @@ class LiveJEPA:
         else:
             lines.append(("action: --", (150, 150, 150)))
 
+        if self.side_head is not None:
+            if self.last_side_head is not None:
+                pred = self.last_side_head
+                order = pred["order"]
+                prob = pred["presence_prob"]
+                active = [
+                    int(s) for s in order
+                    if float(prob[s]) >= self.side_head_threshold
+                ][: self.side_head_max_slots]
+                if active:
+                    s0 = active[0]
+                    p = pred["pos_cm"][s0]
+                    v = pred["vel_cms"][s0]
+                    lines.append(
+                        (
+                            f"side-head: {len(active)} obj | #1 pos=({p[0]:+.1f},{p[1]:+.1f},{p[2]:+.1f})cm "
+                            f"vel=({v[0]:+.1f},{v[1]:+.1f},{v[2]:+.1f})cm/s",
+                            (140, 255, 220),
+                        )
+                    )
+                else:
+                    lines.append(("side-head: no objects above threshold", (150, 210, 210)))
+            else:
+                lines.append(("side-head: waiting for inference...", (150, 210, 210)))
+
         key_help = "Q/ESC quit   R reset   N next task   SPACE pause   -/= speed"
         if self.alt_prompt:
             key_help += "   T toggle prompt"
+        if self.side_head is not None:
+            key_help += "   O side-head"
         lines.append((key_help, (165, 165, 165)))
         return lines
 
@@ -428,6 +607,7 @@ class LiveJEPA:
             size = (self.display_size, self.display_size)
             agent_bgr = cv2.resize(agent_bgr, size, interpolation=cv2.INTER_NEAREST)
             wrist_bgr = cv2.resize(wrist_bgr, size, interpolation=cv2.INTER_NEAREST)
+        self._draw_side_head_overlay(agent_bgr)
         gap = 4
         top = np.hstack(
             [
@@ -455,6 +635,8 @@ class LiveJEPA:
             return "pause"
         if key in (ord("t"), ord("T")):
             return "toggle"
+        if key in (ord("o"), ord("O")):
+            return "toggle_overlay"
         if key in (ord("-"), ord("_")):
             self.fps = max(2.0, self.fps - 5.0)
             print(f"target speed: {self.fps:g} fps")
@@ -474,7 +656,9 @@ class LiveJEPA:
         print(f"checkpoint: {self.checkpoint_path}")
         print(f"mode:       {self.mode}")
         print(f"device:     {self.device}")
-        print("keys: Q/ESC quit | R reset | N next task | SPACE pause | -/= speed | T toggle prompt")
+        if self.side_head is not None:
+            print(f"side-head:  {self.args.side_head}")
+        print("keys: Q/ESC quit | R reset | N next task | SPACE pause | -/= speed | T toggle prompt | O side-head")
         window_ready = False
         target_episodes = int(self.args.episodes)
         init_index = int(self.args.init_state)
@@ -484,6 +668,8 @@ class LiveJEPA:
                 cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
                 window_ready = True
             obs = self.reset_episode(init_index)
+            if self.side_head_enabled:
+                self._update_side_head(obs)
             max_steps = int(self.args.max_steps) or MAX_STEPS[self.suite_name]
             step = 0
             actions = deque()
@@ -524,6 +710,10 @@ class LiveJEPA:
                         self.toggle_prompt()
                         actions.clear()
                         plan_left = 0
+                    elif cmd == "toggle_overlay":
+                        self.toggle_side_head()
+                        if self.side_head_enabled:
+                            self._update_side_head(obs)
                     elif cmd in ("reset", "next"):
                         restart_cmd = cmd
                         break
@@ -542,6 +732,8 @@ class LiveJEPA:
                 obs, _, _, _ = self.env.step(action)
                 step += 1
                 step_times.append(time.perf_counter())
+                if self.side_head_enabled and step % self.side_head_every == 0:
+                    self._update_side_head(obs)
                 if self.env.check_success():
                     episode_over = "SUCCESS"
                 elif step >= max_steps:
@@ -559,6 +751,10 @@ class LiveJEPA:
                     self.toggle_prompt()
                     actions.clear()
                     plan_left = 0
+                elif cmd == "toggle_overlay":
+                    self.toggle_side_head()
+                    if self.side_head_enabled:
+                        self._update_side_head(obs)
                 elif cmd in ("reset", "next"):
                     restart_cmd = cmd
                     break
@@ -581,6 +777,8 @@ class LiveJEPA:
 
             final_cmd = None
             if not self.args.headless:
+                if self.side_head_enabled:
+                    self._update_side_head(obs)
                 fps_actual = (
                     (len(step_times) - 1) / (step_times[-1] - step_times[0])
                     if len(step_times) >= 2 and step_times[-1] > step_times[0]
@@ -653,6 +851,37 @@ def parse_args(argv=None):
     parser.add_argument("--hold-seconds", type=float, default=1.2)
     parser.add_argument("--headless", action="store_true", help="no window/key input (testing)")
     parser.add_argument("--list-tasks", action="store_true")
+    parser.add_argument(
+        "--side-head",
+        type=str,
+        default=str(PROJECT_ROOT / "runs" / "side_head.pt"),
+        help="object position/motion side-head checkpoint (empty string disables)",
+    )
+    parser.add_argument("--no-side-head", action="store_true", help="disable side-head overlay")
+    parser.add_argument(
+        "--side-head-every",
+        type=int,
+        default=2,
+        help="run side-head every N environment steps",
+    )
+    parser.add_argument(
+        "--side-head-threshold",
+        type=float,
+        default=0.5,
+        help="minimum slot presence probability to draw",
+    )
+    parser.add_argument(
+        "--side-head-max-slots",
+        type=int,
+        default=6,
+        help="maximum number of object slots drawn per frame",
+    )
+    parser.add_argument(
+        "--side-head-arrow-seconds",
+        type=float,
+        default=0.5,
+        help="velocity arrow time length in seconds",
+    )
     return parser.parse_args(argv)
 
 
